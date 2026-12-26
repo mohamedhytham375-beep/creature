@@ -12,19 +12,40 @@
   #bar button:hover{background:rgba(10,44,52,.9)}
   #camBtn{position:fixed;top:10px;right:12px;z-index:6;padding:9px 16px;border:1px solid rgba(120,240,235,.35);
     border-radius:999px;background:rgba(6,26,32,.8);color:#d8feff;font:500 12px/1 "Noto Kufi Arabic",system-ui;cursor:pointer}
-  #camMsg{position:fixed;top:46px;right:12px;z-index:6;max-width:230px;text-align:right;color:#7fd4e2;font-size:9.5px;opacity:.5;pointer-events:none;line-height:1.6}
+  #camMsg{position:fixed;top:94px;right:12px;z-index:6;max-width:min(240px,58vw);text-align:right;color:#7fd4e2;font-size:9.5px;opacity:.5;pointer-events:none;line-height:1.6}
   #overlay{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:3}
   #hud{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:space-around;padding:0 12px 10px;
     pointer-events:none;direction:rtl;color:#bfeaf2;text-shadow:0 0 12px #000}
   #hud div{text-align:center;min-width:70px}
   #hud b{display:block;font:600 15px/1.1 ui-monospace,Menlo,monospace;color:#eafeff}
   #hud span{display:block;margin-top:2px;font-size:9.5px;opacity:.5}
+
+  #camPanel{position:fixed;left:10px;bottom:66px;width:170px;z-index:8;border-radius:14px;overflow:hidden;
+    border:1px solid rgba(120,240,235,.32);box-shadow:0 10px 34px rgba(0,0,0,.6);display:none;background:#02070b}
+  #camPanel.on{display:block}
+  #camWrap{position:relative;line-height:0}
+  #camPanel video,#camPanel canvas{display:block;width:100%;height:auto;transform:scaleX(-1)}
+  #camPanel canvas{position:absolute;inset:0;width:100%;height:100%}
+  #camLbl{position:absolute;top:5px;right:7px;font:500 9px/1 "Noto Kufi Arabic",system-ui;color:#9ff3ea;opacity:.8}
+
+  #shotBtn{position:fixed;top:52px;right:12px;z-index:6;padding:9px 16px;border:1px solid rgba(120,240,235,.35);
+    border-radius:999px;background:rgba(6,26,32,.8);color:#d8feff;font:500 12px/1 "Noto Kufi Arabic",system-ui;cursor:pointer}
+  #camPanel.big{width:min(72vw,340px)}
+  #camPanel.nomirror video,#camPanel.nomirror canvas{transform:none}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<canvas id="overlay"></canvas>
+<div id="camPanel">
+  <div id="camWrap">
+    <video id="camView" playsinline muted autoplay></video>
+    <canvas id="ov"></canvas>
+    <div id="camLbl">٤٢ نقطة · إيدين</div>
+  </div>
+</div>
 <button id="camBtn">شغّل الكاميرا</button>
+<button id="shotBtn">صوّر إيدك</button>
+<input id="shotFile" type="file" accept="image/*" capture="environment" style="display:none">
 <div id="camMsg">كل المعالجة على جهازك — مفيش أي رفع لأي سيرفر.</div>
 <div id="bar"><button id="splitBtn">قسّم الخلية</button><button id="ringBtn">رتّبهم دايرة</button><button id="lineBtn">رتّبهم خط</button></div>
 <div id="hud">
@@ -33,8 +54,10 @@
   <div><b id="hS">0</b><span>الانفعال</span></div>
   <div><b id="hF">0</b><span>م.الفريم</span></div>
 </div>
-<script>
-"use strict";
+<script type="module">
+import { FilesetResolver, HandLandmarker } from './vision/vision_bundle.js';
+const VISION_BASE = new URL('./vision', location.href).href;
+
 /* ====== خلايا متعددة: كل خلية شبكة كتل ونوابض ومذبذبات وطاقة مستقلة ====== */
 const cv = document.getElementById('c');
 const gl = cv.getContext('webgl2', {antialias:false, alpha:false, powerPreference:'high-performance'});
@@ -418,6 +441,7 @@ out vec4 outC;
 uniform vec2 uRes; uniform float uTime;
 uniform int uCount;
 uniform vec2 uC[64]; uniform float uR0[64]; uniform float uE[64]; uniform vec3 uTint[64]; uniform float uZ[64]; uniform vec2 uNuc[64];
+uniform float uThick[64];
 uniform sampler2D uRadii; uniform sampler2D uBehind; uniform float uUseBehind;
 uniform float uImpact, uShock, uPress;
 uniform vec2 uTouch; uniform float uTouchAmt;
@@ -443,6 +467,22 @@ float radiusAt(int row, float a){
   float r1 = texelFetch(uRadii, ivec2(i1,row), 0).r;
   return mix(r0,r1,f);
 }
+/* one consistent radius: the organic wobble compressed toward the mean so the body reads as a ball */
+float smoothR(int i, float a){
+  return uR0[i] + 0.15*(radiusAt(i,a) - uR0[i]);
+}
+/* signed-distance-like field of one cell in 3D (z in pixels, +z toward the viewer) */
+float field(int i, vec2 xy, float z, float halfT, float fi){
+  vec2 dd = xy - uC[i];
+  float rr = length(dd);
+  float a  = atan(dd.y, dd.x)/6.2831853 + 0.5;
+  float RR = smoothR(i, a);
+  float qq = rr/max(RR,1.0);
+  float zz = z/max(halfT,1.0);
+  float lump = (fbm(dd*0.013 + vec2(fi*5.1, 0.0)) - 0.5)*0.11
+             + (vnoise(vec2(z*0.030 + uTime*0.22, fi*3.7)) - 0.5)*0.07;
+  return (sqrt(qq*qq + zz*zz) + lump - 1.0) * min(RR, halfT);
+}
 void main(){
   vec2 p = gl_FragCoord.xy;
   vec3 col = behind(p);
@@ -451,93 +491,126 @@ void main(){
     vec2 c = uC[i];
     vec2 d = p - c;
     float r = length(d);
-    if (r > uR0[i]*2.4) continue;
+    if (r > uR0[i]*1.55) continue;
     float ang = atan(d.y,d.x)/6.2831853 + 0.5;
-    float Rr = radiusAt(i, ang);
-    float sd = r - Rr;
-    vec2 nrm = normalize(d + vec2(1e-4));
+    float Rr = smoothR(i, ang);
     float e = uE[i];
-    float inside = 1.0 - smoothstep(-1.2, 1.2, sd);
-    float depth = clamp(-sd/max(Rr,1.0), 0.0, 1.0);
-    /* ================= thick-body model ================= */
-    float nr = clamp(r/max(Rr,1.0), 0.0, 1.0);
-    float hz = sqrt(max(0.0, 1.0 - nr*nr));          /* dome height: 1 at centre, 0 at the rim */
-    /* refraction: a thick lens magnifies and bends what sits behind it, with a little colour split */
-    float kG = 1.0 - 0.36*hz;
-    float kB = 1.0 - 0.27*hz;
-    vec3 refr;
-    refr.rg = behind(c + d*kG + nrm*1.6).rg;
-    refr.b  = behind(c + d*kB - nrm*1.6).b;
-    /* Beer-Lambert: the thicker the path through the body, the more its own colour eats the light */
-    float absorb = exp(-1.15*hz*(0.55 + 0.45*e));
-    col = mix(col, refr*absorb, inside*0.88);
-    /* surface normal of an oblate dome + the wobble of the real membrane */
-    float rA = radiusAt(i, ang + 0.006), rB = radiusAt(i, ang - 0.006);
-    float slope = clamp((rA - rB)/(0.012*max(Rr,1.0)), -0.55, 0.55);
-    vec3 tang = vec3(-nrm.y, nrm.x, 0.0);
-    vec3 n3 = normalize(vec3(nrm*nr*0.92, hz + 0.02) - tang*slope*0.045);
-    vec3 L = normalize(vec3(-0.42, 0.60, 0.68));
-    float ndl  = clamp(dot(n3,L)*0.5 + 0.5, 0.0, 1.0);
-    float fres = pow(1.0 - clamp(n3.z, 0.0, 1.0), 3.0);
-    float spc1 = pow(max(0.0, dot(reflect(-L, n3), vec3(0.0,0.0,1.0))), 11.0);
-    float spc2 = pow(max(0.0, dot(reflect(-L, n3), vec3(0.0,0.0,1.0))), 96.0);
-    vec3 cold = vec3(0.042,0.130,0.245), warm = vec3(0.070,0.330,0.360);
-    vec3 base = mix(cold, warm, clamp(e*1.15, 0.0, 1.0));
-    /* lit body: bright where the dome faces the light, genuinely dark on the far side */
-    float lit2 = 0.10 + 1.45*ndl*ndl;
-    /* the body's own thickness shades the side turned away from the light */
-    lit2 *= mix(1.0, 0.40, clamp(dot(nrm, normalize(vec2(0.62,-0.78))), 0.0, 1.0)*nr*nr);
-    vec3 lit = base*lit2;
-    lit += vec3(0.82,1.00,0.97)*(spc1*0.26 + spc2*1.55)*(0.34 + 0.66*e);
-    /* a second, tighter sheen from the opposite rim so the surface reads wet */
-    float spc3 = pow(max(0.0, dot(reflect(-normalize(vec3(0.70,-0.30,0.55)), n3), vec3(0.0,0.0,1.0))), 150.0);
-    lit += vec3(0.55,0.92,1.0)*spc3*0.55*(0.25 + 0.75*e);
-    lit += mix(cold, vec3(0.20,0.72,0.72), 0.9)*fres*max(0.0, dot(n3,L))*(0.26 + 0.34*e);
-    /* light that entered at the top leaves as a warm caustic low in the body */
-    float caustic = exp(-pow((p.y - (c.y - Rr*0.50))/(Rr*0.34), 2.0))
-                  * exp(-pow((p.x - c.x)/(Rr*0.80), 2.0));
-    lit += vec3(0.14,0.55,0.55)*caustic*0.34*hz*(0.40 + 0.60*e);
-    /* nucleus: a real little sphere suspended inside, with its own light and its shadow in the jelly */
-    vec2 np = c + uNuc[i];
-    float nrad = uR0[i]*0.26;
-    float nd = length(p - np);
-    if (nd < nrad*2.2){
-      float nz = sqrt(max(0.0, 1.0 - min(1.0, (nd*nd)/(nrad*nrad))));
-      vec3 nn = normalize(vec3((p-np)/max(nrad,1.0), max(0.10, nz)));
-      float ndiff = clamp(dot(nn,L)*0.5 + 0.5, 0.0, 1.0);
-      float nspec = pow(max(0.0, dot(reflect(-L, nn), vec3(0.0,0.0,1.0))), 30.0);
-      vec3 ncol = mix(vec3(0.88,0.44,0.23), vec3(1.0,0.84,0.58), clamp(e*1.3,0.0,1.0));
-      float core = smoothstep(nrad*1.25, nrad*0.42, nd);
-      lit += ncol*(0.22 + 0.50*ndiff)*core*(0.55 + 0.45*e);
-      lit += vec3(1.0,0.95,0.86)*nspec*core*0.50;
-      lit *= mix(1.0, 0.55, smoothstep(nrad*1.95, nrad*1.00, nd));
-      lit += ncol*0.13*exp(-nd/(nrad*1.9))*(0.40 + 0.60*e);
-    }
-    /* filaments: short, broken, only around the nucleus */
-    vec2 dn = d - uNuc[i];
-    float a2 = atan(dn.y, dn.x);
     float fi = float(i);
-    /* interior structure: drifting cloudy swirls, no radial symmetry */
-    vec2 sp = dn/max(uR0[i],1.0);
-    float sw1 = fbm(sp*3.4 + vec2(fi*2.7 + uTime*0.045, -uTime*0.032));
-    float sw2 = fbm(sp*7.1 - vec2(uTime*0.028, fi*1.9));
-    float swirl = pow(clamp(sw1*0.75 + sw2*0.45 - 0.30, 0.0, 1.0), 1.7);
-    lit += vec3(0.26,0.64,0.64)*swirl*hz*(0.22 + 0.34*e);
-    /* a faint denser ring where the membrane folds back on itself */
-    float fold = exp(-pow((nr - 0.66)/0.13, 2.0))*(0.30 + 0.40*sw1);
-    lit *= mix(1.0, 0.72, fold*0.8);
-    float td = length(p - uTouch);
-    lit += vec3(0.34,0.85,0.80)*exp(-td/(uR0[i]*0.34))*uTouchAmt*0.38;
-    /* composite: thin and glassy at the rim, dense in the middle */
-    /* dense body, glassy only at the very edge */
-    lit *= mix(0.52, 1.0, smoothstep(1.0, 0.70, nr));
-    float alpha = inside*(0.97 - 0.34*fres);
-    col = mix(col, lit + refr*absorb*0.20, alpha);
-    /* dark seam just outside each body so touching cells stay separate */
-    col *= 1.0 - 0.52*exp(-pow((sd - 2.0)/2.4, 2.0));
-    float rim = exp(-abs(sd)/0.85);
-    col += mix(vec3(0.34,0.90,0.88), vec3(0.82,1.0,0.98), e)*rim*(0.14 + 0.26*e)*(0.30 + 0.70*ndl);
-    col += vec3(0.11,0.46,0.72)*exp(-abs(sd)/(uR0[i]*0.09))*(0.03 + 0.05*e);
+    if (r > Rr){
+      float sd = r - Rr;
+      col += mix(vec3(0.26,0.82,0.86), vec3(0.72,1.0,0.98), e)*exp(-sd/1.7)*(0.04+0.09*e);
+      continue;
+    }
+    float halfT = uThick[i];
+    float invT = 1.0/max(halfT,1.0);
+    float kmin = min(Rr, halfT);
+    float qq = r/max(Rr,1.0);
+    float lumpXY = (fbm(d*0.013 + vec2(fi*5.1,0.0)) - 0.5)*0.11;
+    float t = 0.0, tHit = -1.0;
+    for (int s=0;s<18;s++){
+      float z = halfT*1.45 - t;
+      float zz = z*invT;
+      float lump = lumpXY + (vnoise(vec2(z*0.030 + uTime*0.22, fi*3.7)) - 0.5)*0.07;
+      float f = (sqrt(qq*qq + zz*zz) + lump - 1.0)*kmin;
+      if (f < 0.4){ tHit = t; break; }
+      t += max(1.2, f*0.60);
+      if (t > halfT*2.9) break;
+    }
+    if (tHit < 0.0) continue;
+    float zh = halfT*1.45 - tHit;
+    vec3 ph = vec3(p, zh);
+    float e2 = 1.7;
+    vec3 n3 = normalize(vec3(
+      field(i, p+vec2(e2,0.0), zh, halfT, fi) - field(i, p-vec2(e2,0.0), zh, halfT, fi),
+      field(i, p+vec2(0.0,e2), zh, halfT, fi) - field(i, p-vec2(0.0,e2), zh, halfT, fi),
+      field(i, p, zh+e2, halfT, fi) - field(i, p, zh-e2, halfT, fi)));
+    if (n3.z < 0.0) n3 = -n3;
+    vec3 V = vec3(0.0,0.0,-1.0);
+    vec3 rd = refract(V, n3, 0.752);
+    if (dot(rd,rd) < 0.01) rd = V;
+    float ti = 1.2, tOut = halfT*2.1;
+    for (int s=0;s<12;s++){
+      vec3 q = ph + rd*ti;
+      float f = field(i, q.xy, q.z, halfT, fi);
+      if (f > 0.0 || ti > halfT*2.2){ tOut = ti; break; }
+      ti += max(1.4, -f*0.50);
+    }
+    vec3 ep = ph + rd*tOut;
+    vec3 refr;
+    refr.r = behind(ep.xy + vec2(2.4,0.0)).r;
+    refr.g = behind(ep.xy).g;
+    refr.b = behind(ep.xy - vec2(2.4,0.0)).b;
+    vec3 under = refr*exp(-tOut*invT*1.45);
+    vec3 L = normalize(vec3(-0.45,0.55,0.72));
+    /* ---- organelles floating inside the membrane, seen through it ---- */
+    for (int k=0;k<4;k++){
+      float fk = float(k);
+      vec2 off = vec2(cos(fi*2.1+fk*2.4), sin(fi*1.7+fk*2.9))*uR0[i]*0.44;
+      vec3 opos = vec3(c + uNuc[i]*0.35 + off, sin(fi*1.3+fk*2.1)*halfT*0.42);
+      float orad = uR0[i]*(0.070 + 0.045*fract(fi*0.37+fk*0.61));
+      vec3 oc2 = ph - opos;
+      float b2 = dot(oc2, rd), c2 = dot(oc2,oc2) - orad*orad;
+      float d2q = b2*b2 - c2;
+      if (d2q > 0.0){
+        float t2 = -b2 - sqrt(d2q);
+        if (t2 > 0.0 && t2 < tOut){
+          vec3 hp2 = ph + rd*t2;
+          vec3 nn2 = normalize(hp2 - opos);
+          float l2 = clamp(dot(nn2,L)*0.5+0.5, 0.0, 1.0);
+          float o2 = exp(-t2*invT*0.85);
+          vec3 oc3 = mix(vec3(0.10,0.42,0.44), vec3(0.60,0.88,0.82), clamp(0.25+e,0.0,1.0));
+          under = mix(under, oc3*(0.30+0.90*l2)*o2, 0.85*o2);
+        }
+      }
+    }
+    /* ---- the nucleus: a warm core with real depth ---- */
+    vec3 nucC = vec3(0.0); float nucM = 0.0;
+    vec3 npos = vec3(c + uNuc[i], -halfT*0.10);
+    float nrad = uR0[i]*0.155;
+    vec3 oc = ph - npos;
+    float bq = dot(oc, rd), cq = dot(oc,oc) - nrad*nrad;
+    float disc = bq*bq - cq;
+    if (disc > 0.0){
+      float th = -bq - sqrt(disc);
+      if (th > 0.0 && th < tOut){
+        vec3 hp = ph + rd*th;
+        vec3 nn = normalize(hp - npos);
+        float nl = clamp(dot(nn,L)*0.5+0.5, 0.0, 1.0);
+        float ns = pow(max(0.0, dot(reflect(-L,nn), -rd)), 70.0);
+        vec3 ncol = mix(vec3(0.55,0.20,0.07), vec3(1.0,0.62,0.26), clamp(0.40+e*1.1,0.0,1.0));
+        float occ = exp(-th*invT*0.42);
+        float na = atan(hp.y-npos.y, hp.x-npos.x);
+        float wob2 = 1.0 + 0.32*sin(na*3.0 + fi*2.7) + 0.20*sin(na*5.0 - fi*1.3);
+        float edge = smoothstep(nrad*0.45*wob2, nrad*1.05*wob2, length(hp.xy-npos.xy));
+        nucC = ncol*(0.45+0.75*nl)*occ*(0.80+0.20*e) + vec3(1.0,0.80,0.52)*ns*occ*0.22;
+        nucM = 0.94*occ*(1.0-edge);
+      }
+    }
+    /* fine structure drifting through the membrane */
+    float sw = fbm(ph.xy*0.013 + vec2(fi*2.3, uTime*0.05));
+    under += vec3(0.13,0.40,0.42)*pow(clamp(sw-0.45,0.0,1.0),1.6)*(0.35+0.55*e);
+    float ndl = pow(max(0.0, dot(n3,L)), 1.20);
+    float ndv = clamp(n3.z, 0.0, 1.0);
+    float fres = pow(1.0 - ndv, 4.5);
+    float spec = pow(max(0.0, dot(reflect(-L,n3), vec3(0.0,0.0,1.0))), 420.0);
+    float spec2 = pow(max(0.0, dot(reflect(-L,n3), vec3(0.0,0.0,1.0))), 12.0);
+    vec3 cold = vec3(0.030,0.100,0.200), warm = vec3(0.075,0.330,0.365);
+    vec3 base = mix(cold, warm, clamp(0.22 + e*0.95, 0.0, 1.0));
+    vec3 surf = base*(0.10 + 1.90*ndl);
+    surf += mix(cold, vec3(0.26,0.82,0.82), 0.9)*fres*(0.60+0.45*e);
+    surf += vec3(0.90,1.0,0.99)*(spec*2.10 + spec2*0.20)*(0.45+0.55*e);
+    surf += vec3(0.18,0.62,0.62)*pow(1.0-ndv,2.0)*0.34*(0.4+0.6*e);
+    surf += vec3(0.55,0.95,1.0)*pow(fres,1.4)*max(0.0,dot(n3,L))*0.55;
+    /* the membrane itself: a visible wall band with a dark line just inside it */
+    float mb = exp(-pow((qq-0.935)/0.050, 2.0));
+    surf += vec3(0.34,0.86,0.86)*mb*0.32*(0.45+0.55*e)*(0.18+0.82*ndl);
+    surf *= mix(0.55, 1.0, smoothstep(0.0, 0.78, qq));
+    surf *= mix(0.58, 1.0, smoothstep(0.80, 0.965, qq));
+    surf += vec3(0.34,0.85,0.80)*exp(-length(p-uTouch)/(uR0[i]*0.34))*uTouchAmt*0.35;
+    col = mix(col, under + surf, 0.965);
+    col = mix(col, nucC, clamp(nucM,0.0,1.0));
+    float sdo = r - Rr;
+    col *= 1.0 - 0.42*exp(-pow((sdo+2.0)/2.6,2.0));
   }
   if (uShock > 0.001){
     float rr = uShock*min(uRes.x,uRes.y)*0.42;
@@ -572,7 +645,7 @@ void main(){ vec2 uv=gl_FragCoord.xy/uRes, d=uv-0.5; float ab=uImpact*0.004;
   o=vec4(c,1.0); }`;
 const pScene=prog(VS,FS_SCENE), pBright=prog(VS,FS_BRIGHT), pBlur=prog(VS,FS_BLUR), pComp=prog(VS,FS_COMP);
 function uni(p,names){ const u={}; for(const n of names) u[n]=gl.getUniformLocation(p,n); return u; }
-const uS=uni(pScene,['uRes','uTime','uCount','uC','uR0','uE','uTint','uZ','uNuc','uRadii','uBehind','uUseBehind','uImpact','uShock','uPress','uTouch','uTouchAmt']);
+const uS=uni(pScene,['uRes','uTime','uCount','uC','uR0','uE','uTint','uZ','uNuc','uThick','uRadii','uBehind','uUseBehind','uImpact','uShock','uPress','uTouch','uTouchAmt']);
 const uB=uni(pBright,['uT','uRes']), uBl=uni(pBlur,['uT','uRes','uDir']), uC2=uni(pComp,['uScene','uBloom','uRes','uTime','uImpact']);
 
 function target(w,h,f){
@@ -596,6 +669,7 @@ const dummyTex=gl.createTexture();
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST); })();
 const radiiAll=new Float32Array(NB*MAXC);
+const cellThick=new Float32Array(MAXC);
 function initRadiiTex(){
   gl.bindTexture(gl.TEXTURE_2D,radiiTex);
   gl.texImage2D(gl.TEXTURE_2D,0,gl.R32F,NB,MAXC,0,gl.RED,gl.FLOAT,null);
@@ -621,7 +695,7 @@ function packCells(list){
     const c = list[i];
     radiiAll.set(c.radii, i*NB);
     cellC[i*2]=c.visCx||c.cx; cellC[i*2+1]=c.visCy||c.cy;
-    cellR0[i]=c.R0; cellE[i]=c.E;
+    cellR0[i]=c.R0; cellE[i]=c.E; cellThick[i]=c.R0*0.62;
     cellTint[i*3]=c.tint[0]; cellTint[i*3+1]=c.tint[1]; cellTint[i*3+2]=c.tint[2];
     const tt2 = performance.now()/1000;
     cellNuc[i*2]   = Math.cos(tt2*0.7 + c.seed)*c.R0*0.20;
@@ -637,7 +711,7 @@ function drawScene(fb, n, behindTex, useBehind){
   gl.uniform2f(uS.uRes,W,H); gl.uniform1f(uS.uTime,performance.now()/1000);
   gl.uniform1i(uS.uCount,n);
   gl.uniform2fv(uS.uC,cellC); gl.uniform1fv(uS.uR0,cellR0); gl.uniform1fv(uS.uE,cellE);
-  gl.uniform3fv(uS.uTint,cellTint); gl.uniform2fv(uS.uNuc,cellNuc);
+  gl.uniform3fv(uS.uTint,cellTint); gl.uniform2fv(uS.uNuc,cellNuc); gl.uniform1fv(uS.uThick,cellThick);
   gl.uniform1f(uS.uImpact,impact); gl.uniform1f(uS.uShock,shockT); gl.uniform1f(uS.uPress,FING.press);
   gl.uniform2f(uS.uTouch,lastTouch[0],lastTouch[1]); gl.uniform1f(uS.uTouchAmt,FING.heat);
   gl.uniform1f(uS.uUseBehind, useBehind ? 1 : 0);
@@ -722,9 +796,10 @@ document.getElementById('lineBtn').addEventListener('click', ()=>arrange('line')
 /* ---------------- camera: 21 hand landmarks (MediaPipe Tasks Vision) ---------------- */
 const camBtn = document.getElementById('camBtn');
 const camMsg = document.getElementById('camMsg');
-const ov = document.getElementById('overlay');
+const camPanel = document.getElementById('camPanel');
+const ov = document.getElementById('ov');
 const ovx = ov.getContext('2d');
-const video = document.createElement('video');
+const video = document.getElementById('camView');
 video.playsInline = true; video.muted = true; video.autoplay = true;
 let camOn = false, camStream = null, handLM = null, lastVideoTime = -1, camFrames = 0, lmMs = 0;
 let delegateUsed = '?', lastDet = 0, detMs = 0, lastDetT = 0;
@@ -736,17 +811,18 @@ const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,1
 const HAND_COL = ['rgba(120,255,240,', 'rgba(255,190,120,'];
 
 function sizeOverlay(){
+  const w = ov.clientWidth || 170, h = ov.clientHeight || 128;
   const d = Math.min(2, window.devicePixelRatio||1);
-  ov.width = Math.floor(innerWidth*d); ov.height = Math.floor(innerHeight*d);
+  ov.width = Math.floor(w*d); ov.height = Math.floor(h*d);
   ovx.setTransform(d,0,0,d,0,0);
 }
 sizeOverlay(); window.addEventListener('resize', sizeOverlay);
 
 async function loadModel(){
-  const mod = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
-  const fileset = await mod.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  const mod = { FilesetResolver, HandLandmarker };
+  const fileset = await mod.FilesetResolver.forVisionTasks(VISION_BASE + '/wasm');
   const opts = {
-    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+    baseOptions: { modelAssetPath: VISION_BASE + '/hand_landmarker.task' },
     runningMode: 'VIDEO', numHands: 2,
     minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5
   };
@@ -809,51 +885,79 @@ function readHands(){
 }
 
 function drawOverlay(){
-  ovx.clearRect(0,0,innerWidth,innerHeight);
+  const w = ov.clientWidth || 170, h = ov.clientHeight || 128;
+  ovx.clearRect(0,0,w,h);
   if (!camOn) return;
-  const d = Math.min(2, window.devicePixelRatio||1);
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const sc = Math.max(w/vw, h/vh), ox = (w - vw*sc)/2, oy = (h - vh*sc)/2;
   for (let i=0;i<HL.length;i++){
-    const h = HL[i], col = HAND_COL[i % 2];
-    const pts = h.pts.map(p => ({x:p.x/d, y:(innerHeight*d - p.y)/d}));
-    ovx.strokeStyle = col + '0.34)';
-    ovx.lineWidth = 1.2;
+    const hh = HL[i], col = HAND_COL[i % 2];
+    /* landmark world coords -> video pixels -> panel pixels (both layers are CSS-mirrored together) */
+    const pts = hh.pts.map(pp => ({ x: ox + (1 - pp.x/W)*vw*sc, y: oy + (1 - pp.y/H)*vh*sc }));
+    ovx.strokeStyle = col + '0.55)';
+    ovx.lineWidth = 1.4;
     for (let k=0;k<CONN.length;k++){
       const a = pts[CONN[k][0]], b = pts[CONN[k][1]];
       ovx.beginPath(); ovx.moveTo(a.x,a.y); ovx.lineTo(b.x,b.y); ovx.stroke();
     }
     for (let k=0;k<pts.length;k++){
       const isTip = (k===4||k===8||k===12||k===16||k===20);
-      ovx.fillStyle = col + (isTip ? '0.85)' : '0.45)');
-      ovx.beginPath(); ovx.arc(pts[k].x, pts[k].y, isTip ? 3.0 : 1.9, 0, 6.2832); ovx.fill();
+      ovx.fillStyle = col + (isTip ? '0.95)' : '0.60)');
+      ovx.beginPath(); ovx.arc(pts[k].x, pts[k].y, isTip ? 2.6 : 1.7, 0, 6.2832); ovx.fill();
     }
-    /* palm halo */
-    const g = ovx.createRadialGradient(pts[9].x, pts[9].y, 2, pts[9].x, pts[9].y, Math.max(18, h.span/d*0.7));
-    g.addColorStop(0, col + '0.10)'); g.addColorStop(1, col + '0)');
-    ovx.fillStyle = g;
-    ovx.beginPath(); ovx.arc(pts[9].x, pts[9].y, Math.max(18, h.span/d*0.7), 0, 6.2832); ovx.fill();
   }
+}
+
+function camExplain(err){
+  const n = (err && err.name) ? err.name : 'Error';
+  if (n === 'NotAllowedError' || n === 'PermissionDeniedError')
+    return 'المتصفح رفض إذن الكاميرا. دوس على أيقونة القفل في شريط العنوان ← الكاميرا ← السماح، وبعدين اضغط الزرار تاني.';
+  if (n === 'NotFoundError' || n === 'DevicesNotFoundError')
+    return 'مفيش كاميرا متاحة على الجهاز ده. افتح الصفحة من تليفونك أو من لابتوب بكاميرا.';
+  if (n === 'NotReadableError' || n === 'TrackStartError')
+    return 'الكاميرا مشغولة بتطبيق تاني (زووم أو تيمز أو كاميرا). اقفله واضغط الزرار تاني.';
+  if (n === 'OverconstrainedError')
+    return 'الكاميرا مش بتدعم الإعدادات المطلوبة — بجرّب إعدادات أبسط.';
+  if (n === 'SecurityError')
+    return 'الصفحة مش على HTTPS فالمتصفح بيمنع الكاميرا.';
+  return 'الكاميرا مش اشتغلت (' + n + ')' + (err && err.message ? ': ' + String(err.message).slice(0,90) : '') + '. الماوس شغال عادي.';
 }
 
 async function startCamera(){
   camBtn.textContent = 'بجهّز الكاميرا…';
-  try {
-    camStream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640}, height:{ideal:480}, facingMode:'user'}, audio:false});
-    video.srcObject = camStream;
-    await video.play();
-  } catch (err){
+  camMsg.textContent = 'بستأذن الكاميرا…';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
     camOn = false;
     camBtn.textContent = 'جرّب الكاميرا تاني';
-    camMsg.textContent = 'الكاميرا مش متاحة (' + (err && err.name ? err.name : 'خطأ') + '). الماوس شغال عادي.';
+    camMsg.textContent = 'المتصفح مش بيدّي وصول للكاميرا على الصفحة دي (محتاجة HTTPS و iframe مسموح له بالكاميرا). الماوس شغال.';
     return;
   }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640}, height:{ideal:480}, facingMode:'user'}, audio:false});
+  } catch (err1){
+    if (err1 && err1.name === 'OverconstrainedError'){
+      try { camStream = await navigator.mediaDevices.getUserMedia({video:true, audio:false}); }
+      catch (err2){ camOn = false; camBtn.textContent = 'جرّب الكاميرا تاني'; camMsg.textContent = camExplain(err2); return; }
+    } else {
+      camOn = false;
+      camBtn.textContent = 'جرّب الكاميرا تاني';
+      camMsg.textContent = camExplain(err1);
+      return;
+    }
+  }
+  video.srcObject = camStream;
+  try { await video.play(); } catch(e){}
   camOn = true;
+  hidePhotoMode();
+  camPanel.classList.add('on');
+  sizeOverlay();
   camBtn.textContent = 'الكاميرا شغالة';
-  camMsg.textContent = 'بتحمّل موديل اليد (21 نقطة لكل إيد)…';
+  camMsg.textContent = 'بتحمّل موديل اليد…';
   try {
     handLM = await loadModel();
-    camMsg.textContent = '21 نقطة لكل إيد · إيدين · كل المعالجة على جهازك، مفيش أي رفع لأي سيرفر.';
+    camMsg.textContent = '٢١ نقطة لكل إيد · إيدين · الهيكل مرسوم على الفيديو · كل المعالجة على جهازك.';
   } catch(e){
-    camMsg.textContent = 'موديل اليد مش اتحمّل (' + ((e && e.message) ? e.message.slice(0,70) : 'شبكة؟') + '). الماوس شغال.';
+    camMsg.textContent = 'موديل اليد مش اتحمّل (' + ((e && e.message) ? String(e.message).slice(0,70) : 'شبكة؟') + '). الماوس شغال.';
   }
   loop();
 }
@@ -864,6 +968,84 @@ function loop(){
   drawOverlay();
   setTimeout(loop, 33);
 }
+/* ---------------- photo path: no getUserMedia at all ---------------- */
+const shotBtn = document.getElementById('shotBtn');
+const shotFile = document.getElementById('shotFile');
+const shotCanvas = document.createElement('canvas');
+let handImg = null;
+async function getImgModel(){
+  if (handImg) return handImg;
+  const mod = { FilesetResolver, HandLandmarker };
+  const fileset = await mod.FilesetResolver.forVisionTasks(VISION_BASE + '/wasm');
+  handImg = await mod.HandLandmarker.createFromOptions(fileset, {
+    baseOptions:{ modelAssetPath: VISION_BASE + '/hand_landmarker.task' },
+    runningMode:'IMAGE', numHands:2,
+    minHandDetectionConfidence:0.35, minHandPresenceConfidence:0.35, minTrackingConfidence:0.35
+  });
+  return handImg;
+}
+function showPhotoMode(){
+  camOn = false;
+  camPanel.classList.add('on'); camPanel.classList.add('big'); camPanel.classList.add('nomirror');
+  video.style.display = 'none';
+  ov.style.position = 'static'; ov.style.width = 'auto'; ov.style.height = 'auto';
+  ov.style.maxHeight = '58vh'; ov.style.maxWidth = '100%';
+}
+function hidePhotoMode(){
+  camPanel.classList.remove('big'); camPanel.classList.remove('nomirror');
+  video.style.display = '';
+  ov.style.position = ''; ov.style.width = ''; ov.style.height = '';
+  ov.style.maxHeight = ''; ov.style.maxWidth = '';
+}
+async function onShot(){
+  const f = shotFile.files && shotFile.files[0];
+  if (!f) return;
+  showPhotoMode();
+  camMsg.textContent = 'بحلّل الصورة…';
+  const img = new Image();
+  const url = URL.createObjectURL(f);
+  img.src = url;
+  try { await img.decode(); } catch(e){}
+  const sc0 = Math.min(1, 640/Math.max(1, img.naturalWidth || 1));
+  shotCanvas.width  = Math.max(1, Math.round((img.naturalWidth || 640)*sc0));
+  shotCanvas.height = Math.max(1, Math.round((img.naturalHeight || 480)*sc0));
+  const sctx = shotCanvas.getContext('2d');
+  sctx.drawImage(img, 0, 0, shotCanvas.width, shotCanvas.height);
+  let res = null;
+  try {
+    const m = await getImgModel();
+    res = m.detect(shotCanvas);
+  } catch(e){
+    camMsg.textContent = 'موديل اليد مش اتحمّل (' + String((e && e.message) || e).slice(0,70) + '). محتاج نت.';
+    URL.revokeObjectURL(url);
+    return;
+  }
+  const w = shotCanvas.width, h = shotCanvas.height;
+  ov.width = w; ov.height = h;
+  ovx.setTransform(1,0,0,1,0,0);
+  ovx.drawImage(shotCanvas, 0, 0);
+  const lms = (res && res.landmarks) ? res.landmarks : [];
+  for (let i=0;i<lms.length;i++){
+    const col = HAND_COL[i % 2];
+    const pts = lms[i].map(pp => ({ x: pp.x*w, y: pp.y*h }));
+    ovx.strokeStyle = col + '0.85)'; ovx.lineWidth = Math.max(2, w*0.005);
+    for (let k=0;k<CONN.length;k++){
+      const a = pts[CONN[k][0]], b = pts[CONN[k][1]];
+      ovx.beginPath(); ovx.moveTo(a.x,a.y); ovx.lineTo(b.x,b.y); ovx.stroke();
+    }
+    for (let k=0;k<pts.length;k++){
+      const isTip = (k===4||k===8||k===12||k===16||k===20);
+      ovx.fillStyle = col + (isTip ? '1)' : '0.8)');
+      ovx.beginPath(); ovx.arc(pts[k].x, pts[k].y, isTip ? Math.max(4,w*0.011) : Math.max(3,w*0.007), 0, 6.2832); ovx.fill();
+    }
+  }
+  camMsg.textContent = lms.length
+    ? ('لقيت ' + lms.length + ' إيد · ' + (lms.length*21) + ' نقطة — الهيكل مرسوم على صورتك')
+    : 'مفيش إيد واضحة في الصورة. جرّب صورة أقرب، الكف كله جوّه الإطار، وإضاءة أحسن.';
+  URL.revokeObjectURL(url);
+}
+shotBtn.addEventListener('click', () => shotFile.click());
+shotFile.addEventListener('change', onShot);
 camBtn.addEventListener('click', startCamera);
 /* ---------- loop ---------- */
 const DT=1/60; let last=0,acc=0,frameMs=16.7,frames=0,hudT=0,slowT=0,RSdecay=0;
